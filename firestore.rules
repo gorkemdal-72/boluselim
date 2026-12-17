@@ -1,0 +1,71 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{db}/documents {
+    function verified() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+    function text(v, max) {
+      return v is string && v.size() > 0 && v.size() <= max;
+    }
+    function dateOrNull(v) {
+      return v == null || (v is string && v.matches('[0-9]{4}-[0-9]{2}-[0-9]{2}'));
+    }
+    function changes(fields) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(fields);
+    }
+
+    function validRide(r) {
+      return r.keys().hasOnly(['driverId', 'driver', 'from', 'to', 'fromName', 'toName', 'time', 'days', 'seats', 'taken', 'price', 'cancelledOn'])
+        && r.driverId == request.auth.uid
+        && text(r.driver, 200) && text(r.fromName, 80) && text(r.toName, 80)
+        && r.from is latlng && r.to is latlng
+        && r.time is string && r.time.matches('([01][0-9]|2[0-3]):[0-5][0-9]')
+        && r.days is list && r.days.size() > 0 && r.days.size() <= 7 && r.days.hasOnly([1, 2, 3, 4, 5, 6, 7])
+        && r.seats is int && r.seats >= 1 && r.seats <= 6
+        && r.taken is int && r.taken >= 0 && r.taken <= r.seats
+        && r.price is int && r.price > 0 && r.price <= 100000
+        && dateOrNull(r.cancelledOn);
+    }
+
+    match /rides/{rideId} {
+      allow read: if verified();
+      allow create: if verified() && validRide(request.resource.data) && request.resource.data.taken == 0;
+      allow update: if verified() && resource.data.driverId == request.auth.uid
+        && changes(['taken', 'cancelledOn']) && validRide(request.resource.data);
+    }
+
+    // Pickup points are private: only the passenger and that ride's driver can read a request.
+    match /requests/{requestId} {
+      allow read: if verified()
+        && (resource.data.driverId == request.auth.uid || resource.data.passengerId == request.auth.uid);
+
+      allow create: if verified() && validRequest(request.resource.data);
+
+      allow update: if verified() && (
+        (resource.data.driverId == request.auth.uid && changes(['status'])
+          && resource.data.status == 'pending' && validDecision())
+        || (resource.data.passengerId == request.auth.uid && changes(['absentOn'])
+          && dateOrNull(request.resource.data.absentOn)));
+
+      function ridePath() {
+        return /databases/$(db)/documents/rides/$(request.resource.data.rideId);
+      }
+      function validRequest(q) {
+        return q.keys().hasOnly(['rideId', 'driverId', 'passengerId', 'passenger', 'pickup', 'dropoff', 'status', 'absentOn'])
+          && q.passengerId == request.auth.uid
+          && requestId == q.rideId + '_' + request.auth.uid
+          && text(q.passenger, 200)
+          && q.pickup is latlng && q.dropoff is latlng
+          && q.status == 'pending' && q.absentOn == null
+          && q.driverId != request.auth.uid
+          && q.driverId == get(ridePath()).data.driverId;
+      }
+      // Approving must take a seat in the same write. A driver can still miscount their own car.
+      function validDecision() {
+        return request.resource.data.status == 'rejected'
+          || (request.resource.data.status == 'approved'
+            && getAfter(ridePath()).data.taken == get(ridePath()).data.taken + 1);
+      }
+    }
+  }
+}
